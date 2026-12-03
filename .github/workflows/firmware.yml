@@ -1,0 +1,101 @@
+name: Y2 fixed Wi-Fi Share firmware
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  reborn:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash setup-sources.sh
+      - name: Install host dependencies and build pinned FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential clang pkg-config nasm yasm dbus libdbus-1-dev libsqlite3-dev libasound2-dev libdrm-dev libgbm-dev libegl-dev libgles-dev libblkid-dev libmount-dev uuid-dev python3-pil zlib1g-dev
+          version=$(cat Y2Reborn/FFMPEG_VERSION)
+          sha=$(sed -n 's/^ARCHIVE_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' Y2Linux/tools/production/ffmpeg9.py)
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" -o ffmpeg.tar.xz
+          printf '%s  %s\n' "$sha" ffmpeg.tar.xz | sha256sum -c -
+          tar -xJf ffmpeg.tar.xz
+          cd "ffmpeg-$version"
+          ./configure --prefix="$RUNNER_TEMP/ffmpeg" --enable-shared --disable-static --disable-programs --disable-doc --disable-network
+          make -j"$(nproc)"
+          make install
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/ffmpeg/lib" >> "$GITHUB_ENV"
+      - name: Reborn checks
+        working-directory: Y2Reborn
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo test --workspace --locked --offline
+  platform:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash setup-sources.sh
+      - name: Install gate dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential pkg-config python3 libdbus-1-dev libblkid-dev libmount-dev uuid-dev
+          sudo mkdir -p /mnt/y2tmp
+          sudo mount -t tmpfs -o size=2g,mode=1777 tmpfs /mnt/y2tmp
+          echo "TMPDIR=/mnt/y2tmp" >> "$GITHUB_ENV"
+      - name: Full upstream platform gate
+        working-directory: Y2Linux
+        run: |
+          umask 022
+          tools/development/platform-gate.sh
+  firmware:
+    needs: [reborn, platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash setup-sources.sh
+      - name: Prepare firmware build environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential bubblewrap clang pkg-config nasm yasm bc bison flex gawk cpio rsync unzip bzip2 xz-utils e2fsprogs util-linux android-sdk-libsparse-utils libssl-dev libelf-dev ccache fakeroot
+          df -h .
+          bwrap --unshare-user --unshare-net --ro-bind / / /usr/bin/true
+      - name: Record validated patch and build ARM firmware
+        run: |
+          umask 022
+          git -C Y2Reborn -c user.name='Y2 firmware CI' -c user.email='github-actions[bot]@users.noreply.github.com' commit -am "Add optional fixed Wi-Fi Share code"
+          cd Y2Linux
+          python3 tools/build/prepare.py
+          python3 tools/production/build.py --public --output out/fixed-wifi-share-code
+      - name: Verify and compress firmware images
+        run: |
+          work=Y2Linux/out/fixed-wifi-share-code
+          e2fsck -fn "$work/buildroot/images/rootfs.ext4"
+          mkdir artifacts
+          gzip -c "$work/buildroot/images/rootfs.ext4" > artifacts/Y2ROOT.img.gz
+          gzip -c "$work/BOOTIMG.img" > artifacts/BOOTIMG.img.gz
+          cp "$work/versions.json" artifacts/
+          (cd artifacts && sha256sum ./*.gz versions.json > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: y2-fixed-wifi-share-images
+          path: artifacts/
+          retention-days: 3
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: firmware-build-logs
+          path: Y2Linux/out/fixed-wifi-share-code/*.log
+          if-no-files-found: ignore
+          retention-days: 3

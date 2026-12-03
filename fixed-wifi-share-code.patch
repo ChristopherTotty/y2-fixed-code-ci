@@ -1,0 +1,523 @@
+diff --git a/app/reborn/src/runtime/effects.rs b/app/reborn/src/runtime/effects.rs
+index 66f9c3c..e1e67bc 100644
+--- a/app/reborn/src/runtime/effects.rs
++++ b/app/reborn/src/runtime/effects.rs
+@@ -351,6 +351,10 @@ impl Runtime {
+                 self.model.settings.wheel_click = when;
+                 self.checkpoint();
+             }
++            Effect::SetWifiShareCode(code) => {
++                self.model.settings.wifi_share_code = code;
++                self.checkpoint();
++            }
+             Effect::SetSpeaker(on) => self.on_set_speaker(on)?,
+             Effect::SetShuffle(mode) => self.on_set_shuffle(mode)?,
+             Effect::SetPlaylistSort(path, sort) => {
+diff --git a/app/reborn/src/share.rs b/app/reborn/src/share.rs
+index 0a6622f..6585536 100644
+--- a/app/reborn/src/share.rs
++++ b/app/reborn/src/share.rs
+@@ -58,7 +58,11 @@ impl Runtime {
+     }
+ 
+     fn share_start(&mut self) -> reborn_ui::ShareView {
+-        match Share::start(share::storages(), PORT) {
++        match Share::start(
++            share::storages(),
++            PORT,
++            self.model.settings.wifi_share_code.as_ref(),
++        ) {
+             Ok(started) => {
+                 let view = reborn_ui::ShareView {
+                     address: started.address.clone(),
+diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
+index 0c1ccaf..6d4e18c 100644
+--- a/crates/reborn-core/src/lib.rs
++++ b/crates/reborn-core/src/lib.rs
+@@ -871,6 +871,31 @@ pub struct ScanSummary {
+     #[serde(default)]
+     pub unplayable: std::collections::BTreeMap<String, u64>,
+ }
++/// A Wi-Fi Share code. Text preserves leading zeroes and debug output hides it.
++#[derive(Clone, PartialEq, Eq, Serialize)]
++#[serde(transparent)]
++pub struct WifiShareCode(String);
++
++impl WifiShareCode {
++    pub fn parse(code: String) -> Option<Self> {
++        (code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit())).then_some(Self(code))
++    }
++
++    pub fn as_str(&self) -> &str {
++        &self.0
++    }
++
++    fn load<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
++        Ok(Option::<String>::deserialize(deserializer)?.and_then(Self::parse))
++    }
++}
++
++impl std::fmt::Debug for WifiShareCode {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("WifiShareCode(..)")
++    }
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct Settings {
+     pub volume: u8,
+@@ -948,6 +973,13 @@ pub struct Settings {
+     /// stock's "Speaker" setting (#28 speaker).
+     #[serde(default = "default_true")]
+     pub speaker: bool,
++    /// None generates a new code each time Wi-Fi Share starts.
++    #[serde(
++        default,
++        deserialize_with = "WifiShareCode::load",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub wifi_share_code: Option<WifiShareCode>,
+     /// Audiobooks stand on Home once the library holds one (Beta 8.19).
+     #[serde(default = "default_true")]
+     pub audiobooks_on_home: bool,
+@@ -1338,6 +1370,7 @@ impl Default for Settings {
+             haptics: Haptics::Off,
+             wheel_click: WheelClick::Off,
+             speaker: true,
++            wifi_share_code: None,
+             audiobooks_on_home: true,
+             audiobook_series: true,
+             smooth_scrolling: true,
+@@ -1679,6 +1712,7 @@ pub enum Effect {
+     SetWrapAround(WrapAround),
+     SetHaptics(Haptics),
+     SetWheelClick(WheelClick),
++    SetWifiShareCode(Option<WifiShareCode>),
+     SetSpeaker(bool),
+     /// Play the audiobook with this key.
+     PlayBook(String, BookStart),
+@@ -2154,6 +2188,26 @@ mod radio_station_tests {
+ mod tests {
+     use super::*;
+     use serde_json::json;
++
++    #[test]
++    fn wifi_share_code_round_trips_and_defaults_to_random() {
++        let mut settings = serde_json::to_value(Settings::default()).unwrap();
++        let legacy: Settings = serde_json::from_value(settings.clone()).unwrap();
++        assert!(legacy.wifi_share_code.is_none());
++        for invalid in ["12345", "1234567", "01234a", "１２３４５６"] {
++            settings["wifi_share_code"] = json!(invalid);
++            let restored: Settings = serde_json::from_value(settings.clone()).unwrap();
++            assert!(restored.wifi_share_code.is_none());
++        }
++        settings["wifi_share_code"] = json!("012345");
++        let restored: Settings = serde_json::from_value(settings.clone()).unwrap();
++        assert_eq!(
++            restored.wifi_share_code.as_ref().unwrap().as_str(),
++            "012345"
++        );
++        assert_eq!(serde_json::to_value(restored).unwrap(), settings);
++    }
++
+     #[test]
+     fn films_in_formats_the_player_cannot_show_are_films_that_do_not_play() {
+         let film = |codec: &str| Track {
+diff --git a/crates/reborn-platform/src/share/mod.rs b/crates/reborn-platform/src/share/mod.rs
+index dc51576..7d9c684 100644
+--- a/crates/reborn-platform/src/share/mod.rs
++++ b/crates/reborn-platform/src/share/mod.rs
+@@ -100,22 +100,33 @@ pub fn own_address() -> Option<Ipv4Addr> {
+ 
+ impl Share {
+     /// Start sharing `storages` on `port` (80 on the player; 0 picks one, for tests).
+-    pub fn start(storages: Vec<Storage>, port: u16) -> io::Result<Share> {
+-        Self::start_with(storages, port, crate::client::sd_write_window)
++    pub fn start(
++        storages: Vec<Storage>,
++        port: u16,
++        fixed: Option<&reborn_core::WifiShareCode>,
++    ) -> io::Result<Share> {
++        Self::start_with(storages, port, crate::client::sd_write_window, fixed)
+     }
+ 
+     pub fn start_with(
+         storages: Vec<Storage>,
+         port: u16,
+         window: fn(bool) -> Result<(), String>,
++        fixed: Option<&reborn_core::WifiShareCode>,
+     ) -> io::Result<Share> {
+         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+         listener.set_nonblocking(true)?;
+         let port = listener.local_addr()?.port();
+-        let number = u32::from_str_radix(&random_hex(4)?, 16).unwrap_or(0) % 1_000_000;
++        let code = match fixed {
++            Some(code) => code.as_str().to_owned(),
++            None => {
++                let number = u32::from_str_radix(&random_hex(4)?, 16).unwrap_or(0) % 1_000_000;
++                format!("{number:06}")
++            }
++        };
+         let shared = Arc::new(Shared {
+             storages,
+-            code: format!("{number:06}"),
++            code,
+             sessions: Mutex::new(vec![]),
+             wrong: Mutex::new((0, None)),
+             stop: AtomicBool::new(false),
+diff --git a/crates/reborn-platform/src/share/tests.rs b/crates/reborn-platform/src/share/tests.rs
+index 0435d07..f1a1284 100644
+--- a/crates/reborn-platform/src/share/tests.rs
++++ b/crates/reborn-platform/src/share/tests.rs
+@@ -49,7 +49,7 @@ fn started(name: &str, guarded: bool) -> (Share, Client, PathBuf) {
+         root: root.clone(),
+         guarded,
+     };
+-    let share = Share::start_with(vec![storage], 0, window).unwrap();
++    let share = Share::start_with(vec![storage], 0, window, None).unwrap();
+     let port = share.address.rsplit(':').next().unwrap().parse().unwrap();
+     let cookie = String::new();
+     (share, Client { port, cookie }, root)
+@@ -68,6 +68,31 @@ fn entered(share: &Share, client: &mut Client) {
+     client.cookie = pair.to_owned();
+ }
+ 
++#[test]
++fn fixed_code_survives_reopening_but_sessions_do_not() {
++    let code = reborn_core::WifiShareCode::parse("012345".into()).unwrap();
++    let start = || {
++        let share = Share::start_with(vec![], 0, window, Some(&code)).unwrap();
++        let port = share.address.rsplit(':').next().unwrap().parse().unwrap();
++        (share, port)
++    };
++    let (share, port) = start();
++    let mut client = Client {
++        port,
++        cookie: String::new(),
++    };
++    assert_eq!(share.code(), "012345");
++    entered(&share, &mut client);
++    drop(share);
++
++    let (share, port) = start();
++    client.port = port;
++    assert_eq!(share.code(), "012345");
++    assert_eq!(client.status("GET", "/api/list"), 401);
++    entered(&share, &mut client);
++    assert_eq!(client.status("GET", "/api/list"), 200);
++}
++
+ #[test]
+ fn nothing_opens_without_the_code_and_wrong_codes_lock() {
+     let (share, mut client, root) = started("code", false);
+diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
+index 024dd7f..e473b94 100644
+--- a/crates/reborn-ui/src/context_menus.rs
++++ b/crates/reborn-ui/src/context_menus.rs
+@@ -529,6 +529,14 @@ impl Ui {
+                         self.keyboard = None;
+                         Effect::BluetoothName(text)
+                     }
++                    Purpose::WifiShareCode => {
++                        let Some(code) = reborn_core::WifiShareCode::parse(text) else {
++                            k.note = "Enter exactly six digits".into();
++                            return Effect::None;
++                        };
++                        self.keyboard = None;
++                        Effect::SetWifiShareCode(Some(code))
++                    }
+                     Purpose::WifiName => {
+                         // A name may start or end with a space: keep it as typed.
+                         if text.is_empty() {
+diff --git a/crates/reborn-ui/src/keyboard.rs b/crates/reborn-ui/src/keyboard.rs
+index 5124039..7190f27 100644
+--- a/crates/reborn-ui/src/keyboard.rs
++++ b/crates/reborn-ui/src/keyboard.rs
+@@ -46,6 +46,7 @@ pub enum Purpose {
+     },
+     /// The name cars, phones and headphones list the player by (#217).
+     DeviceName,
++    WifiShareCode,
+ }
+ 
+ impl Purpose {
+@@ -60,6 +61,7 @@ impl Purpose {
+             Self::LastFmUser => 32,
+             Self::LastFmPassword { .. } => 64,
+             Self::DeviceName => DEVICE_NAME_MAX_BYTES,
++            Self::WifiShareCode => 6,
+         }
+     }
+     /// Wi-Fi limits are in bytes (a 32 byte SSID, a 63 byte passphrase), and so is the
+@@ -73,7 +75,7 @@ impl Purpose {
+     fn secret(&self) -> bool {
+         matches!(
+             self,
+-            Self::WifiPassword { .. } | Self::LastFmPassword { .. }
++            Self::WifiPassword { .. } | Self::LastFmPassword { .. } | Self::WifiShareCode
+         )
+     }
+     pub fn done_label(&self) -> &'static str {
+@@ -85,7 +87,7 @@ impl Purpose {
+             Self::PlaylistRename => "Rename",
+             Self::LastFmUser => "Next",
+             Self::LastFmPassword { .. } => "Sign In",
+-            Self::DeviceName => "Save",
++            Self::DeviceName | Self::WifiShareCode => "Save",
+         }
+     }
+     pub(crate) fn title(&self) -> String {
+@@ -100,6 +102,7 @@ impl Purpose {
+             Self::LastFmUser => "Last.fm Username".into(),
+             Self::LastFmPassword { .. } => "Last.fm Password".into(),
+             Self::DeviceName => "Name".into(),
++            Self::WifiShareCode => "Fixed Wi-Fi Share Code".into(),
+         }
+     }
+     fn prompt(&self) -> String {
+@@ -118,6 +121,7 @@ impl Purpose {
+             Self::LastFmUser => "Username".into(),
+             Self::LastFmPassword { username } => format!("Password for “{username}”"),
+             Self::DeviceName => "What cars and headphones show (empty: Y2Linux)".into(),
++            Self::WifiShareCode => "Enter six digits".into(),
+         }
+     }
+ }
+@@ -238,6 +242,14 @@ impl Keyboard {
+                 })
+                 .collect()
+         };
++        if self.purpose == Purpose::WifiShareCode {
++            return [
++                keys("12345"),
++                keys("67890"),
++                vec![(Key::Reveal, 2.), (Key::Delete, 2.)],
++                vec![(Key::Cancel, 2.), (Key::Done, 2.)],
++            ];
++        }
+         let mut third = vec![match self.layer {
+             Layer::Letters | Layer::Accents => (Key::Shift, 1.5),
+             Layer::Digits => (Key::Page(Layer::Symbols), 1.5),
+diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
+index be13513..d305394 100644
+--- a/crates/reborn-ui/src/lib.rs
++++ b/crates/reborn-ui/src/lib.rs
+@@ -357,6 +357,8 @@ pub enum FmView {
+     },
+ }
+ 
++/// Settings for Wi-Fi Share, before the server is started.
++pub const SHARE_SETTINGS: &str = "share_settings";
+ /// The filter of `Screen::SettingsLibrary` that is the Wi-Fi Share page.
+ pub const SHARE: &str = "share";
+ /// The filter of `Screen::SettingsDisplay` that is the Battery Saver picker.
+diff --git a/crates/reborn-ui/src/pages/library.rs b/crates/reborn-ui/src/pages/library.rs
+index 3fcae1e..da11b4d 100644
+--- a/crates/reborn-ui/src/pages/library.rs
++++ b/crates/reborn-ui/src/pages/library.rs
+@@ -4,8 +4,10 @@ use super::*;
+ 
+ /// Settings → Library: the scan, the storages, Wi-Fi Share and Last.fm.
+ pub(super) fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
+-    if m.navigation.filter == crate::SHARE {
+-        return share(ui);
++    match m.navigation.filter.as_str() {
++        crate::SHARE => return share(ui),
++        crate::SHARE_SETTINGS => return share_settings(m),
++        _ => {}
+     }
+     // Short enough for the value column; the root row counts the songs too.
+     let scan = if m.library.scanning {
+@@ -36,6 +38,24 @@ pub(super) fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
+     }
+ }
+ 
++fn share_settings(m: &AppModel) -> Page {
++    let fixed = m.settings.wifi_share_code.is_some();
++    let code = if fixed { "Fixed code" } else { "New each time" };
++    let edit = if fixed {
++        "Change Fixed Code"
++    } else {
++        "Set Fixed Code"
++    };
++    let mut rows = vec![
++        row("Start Sharing", "share_start", code).with_kind(RowKind::Chevron),
++        row(edit, "share_fixed_code", "Six digits").with_kind(RowKind::Chevron),
++    ];
++    if fixed {
++        rows.push(row("Use a New Code Each Time", "share_random_code", ""));
++    }
++    Page::rows(rows)
++}
++
+ fn share(ui: &Ui) -> Page {
+     let share = &ui.share;
+     let online = matches!(
+diff --git a/crates/reborn-ui/src/screens.rs b/crates/reborn-ui/src/screens.rs
+index 3a4a412..27cb1e2 100644
+--- a/crates/reborn-ui/src/screens.rs
++++ b/crates/reborn-ui/src/screens.rs
+@@ -124,7 +124,9 @@ fn native_screen(
+             crate::views_radio::screen(c, ui, m, tracks, interactive)
+         }
+         // Wi-Fi Share's address and code: a page with a QR code, like the Last.fm sign-in.
+-        Screen::SettingsLibrary if !ui.share.address.is_empty() => {
++        Screen::SettingsLibrary
++            if m.navigation.filter == crate::SHARE && !ui.share.address.is_empty() =>
++        {
+             views_settings::screen(c, ui, m, tracks, interactive)
+         }
+         _ => views_system::page(c, ui, m, tracks, interactive),
+@@ -258,7 +260,9 @@ pub(crate) fn skin_layout<'s>(
+         return None;
+     }
+     // So is Wi-Fi Share's address with its code, and the drawing of the player's buttons.
+-    if (m.screen == Screen::SettingsLibrary && !ui.share.address.is_empty())
++    if (m.screen == Screen::SettingsLibrary
++        && m.navigation.filter == crate::SHARE
++        && !ui.share.address.is_empty())
+         || crate::buttons_page::face(m).is_some()
+         || film_playing(m)
+     {
+@@ -841,7 +845,9 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
+         Screen::TimeZone => "Time Zone".into(),
+         Screen::DateTime => "Date & Time".into(),
+         Screen::HomeMenu => "Home Menu".into(),
+-        Screen::SettingsLibrary if filter == crate::SHARE => "Wi-Fi Share".into(),
++        Screen::SettingsLibrary if matches!(filter, crate::SHARE | crate::SHARE_SETTINGS) => {
++            "Wi-Fi Share".into()
++        }
+         Screen::SettingsLibrary => "Library".into(),
+         Screen::SettingsDisplay if filter == crate::BATTERY_SAVER => "Battery Saver".into(),
+         Screen::SettingsDisplay => "Display & Skin".into(),
+diff --git a/crates/reborn-ui/src/selects.rs b/crates/reborn-ui/src/selects.rs
+index da4b620..a6661ef 100644
+--- a/crates/reborn-ui/src/selects.rs
++++ b/crates/reborn-ui/src/selects.rs
+@@ -339,6 +339,18 @@ impl Ui {
+             "haptics" => Effect::SetHaptics(m.settings.haptics.next()),
+             "wheel_click" => Effect::SetWheelClick(m.settings.wheel_click.next()),
+             "wifi_share" => {
++                Self::go(m, Screen::SettingsLibrary, crate::SHARE_SETTINGS);
++                Effect::None
++            }
++            "share_fixed_code" => {
++                self.keyboard = Some(keyboard::Keyboard::new(
++                    keyboard::Purpose::WifiShareCode,
++                    "",
++                ));
++                Effect::None
++            }
++            "share_random_code" => Effect::SetWifiShareCode(None),
++            "share_start" => {
+                 Self::go(m, Screen::SettingsLibrary, crate::SHARE);
+                 Effect::None
+             }
+diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
+index 3432318..136845c 100644
+--- a/crates/reborn-ui/src/tests.rs
++++ b/crates/reborn-ui/src/tests.rs
+@@ -5205,11 +5205,35 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
+         ]
+     );
+     assert_eq!(select_key(&mut ui, &mut m, "wifi_share"), Effect::None);
++    assert_eq!(m.navigation.filter, crate::SHARE_SETTINGS);
++    assert_eq!(crate::screens::screen_title(&m), "Library › Wi-Fi Share");
++    assert_eq!(keys(&ui, &m), ["share_start", "share_fixed_code"]);
++    assert_eq!(
++        select_key(&mut ui, &mut m, "share_fixed_code"),
++        Effect::None
++    );
++    ui.keyboard.as_mut().unwrap().text = "0123".into();
++    assert_eq!(ui.entry(&mut m, &[], Action::ContextMenu), Effect::None);
++    assert_eq!(
++        ui.keyboard.as_ref().unwrap().note,
++        "Enter exactly six digits"
++    );
++    ui.keyboard.as_mut().unwrap().text = "012345".into();
++    let code = reborn_core::WifiShareCode::parse("012345".into());
++    let effect = ui.entry(&mut m, &[], Action::ContextMenu);
++    assert_eq!(effect, Effect::SetWifiShareCode(code.clone()));
++    assert!(!format!("{effect:?}").contains("012345"));
++    m.settings.wifi_share_code = code;
++    assert_eq!(
++        select_key(&mut ui, &mut m, "share_random_code"),
++        Effect::SetWifiShareCode(None)
++    );
++    assert_eq!(select_key(&mut ui, &mut m, "share_start"), Effect::None);
+     assert_eq!(
+         (m.screen, m.navigation.filter.as_str()),
+         (Screen::SettingsLibrary, crate::SHARE)
+     );
+-    assert_eq!(crate::screens::screen_title(&m), "Library › Wi-Fi Share");
++    assert_eq!(crate::screens::screen_title(&m), "Wi-Fi Share");
+     // Without Wi-Fi the page leads there; with it, it waits for the server, then shows the address.
+     ui.wifi.status = WifiStatus::Disconnected;
+     assert_eq!(keys(&ui, &m), ["radio_wifi"]);
+@@ -5225,7 +5249,7 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
+     assert_eq!(select_key(&mut ui, &mut m, "share_stop"), Effect::None);
+     assert_eq!(
+         (m.screen, m.navigation.filter.as_str()),
+-        (Screen::SettingsLibrary, "")
++        (Screen::SettingsLibrary, crate::SHARE_SETTINGS)
+     );
+ }
+ 
+diff --git a/crates/reborn-ui/src/views_settings.rs b/crates/reborn-ui/src/views_settings.rs
+index 8ee09bf..d0a6fd6 100644
+--- a/crates/reborn-ui/src/views_settings.rs
++++ b/crates/reborn-ui/src/views_settings.rs
+@@ -47,7 +47,9 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
+         Screen::LastFm if ui.lastfm.approval.is_some() => {
+             sign_in_code(c, ui, &page, focus, interactive)
+         }
+-        Screen::SettingsLibrary if !ui.share.address.is_empty() => {
++        Screen::SettingsLibrary
++            if m.navigation.filter == crate::SHARE && !ui.share.address.is_empty() =>
++        {
+             share_code(c, ui, &page, focus, interactive)
+         }
+         Screen::Customize if crate::buttons_page::face(m).is_some() => {
+diff --git a/docs/ui/REBORN-SETTINGS-MAP.md b/docs/ui/REBORN-SETTINGS-MAP.md
+index 75fa974..a9ef193 100644
+--- a/docs/ui/REBORN-SETTINGS-MAP.md
++++ b/docs/ui/REBORN-SETTINGS-MAP.md
+@@ -109,9 +109,10 @@ with the filter "Internet Radio"); without it, or on a player with no tuner, Rad
+ menu itself. The first Y2 revision has the tuner but receives nothing: the page of a search that found no
+ station offers **Hide FM Radio**, which turns the switch off.
+ 
+-Library's **Wi-Fi Share** is a page of `Screen::SettingsLibrary` (filter "share"): the address of the player's
+-file browser as a QR code and in letters, and the six-digit code it asks for. Sharing runs exactly while that
+-page is on screen; **Stop Sharing** is Back ([plan](REBORN-WIFI-SHARE.md)).
++Library's **Wi-Fi Share** opens a settings page (filter `share_settings`) with **Start Sharing** and
++**Set Fixed Code**. The default is a new six-digit code each time. **Start Sharing** opens the address, QR
++code and active code (filter `share`). Sharing runs while that page is open. **Stop Sharing** returns to the
++settings page ([plan](REBORN-WIFI-SHARE.md)).
+ 
+ Library's **Storage** page ends with **SD Card as a USB Stick** (a switch, off by default; only when the platform
+ reports `sd_disk`): a connected computer then gets the SD card as a USB drive instead of a second Music Transfer
+diff --git a/docs/ui/REBORN-WIFI-SHARE.md b/docs/ui/REBORN-WIFI-SHARE.md
+index 2f38484..5c97330 100644
+--- a/docs/ui/REBORN-WIFI-SHARE.md
++++ b/docs/ui/REBORN-WIFI-SHARE.md
+@@ -6,8 +6,10 @@ Internal Storage and the SD card.
+ 
+ ## What the listener gets
+ 
+-1. **Settings → Library → Wi-Fi Share.** The page shows an address (`http://192.168.x.y`), a QR code of it and
++1. **Settings → Library → Wi-Fi Share → Start Sharing.** The page shows an address (`http://192.168.x.y`), a QR code of it and
+    a six-digit code. Sharing is on only while this page is open.
++   **Set Fixed Code** saves a six-digit code on the player. **Use a New Code Each Time** clears it
++   and restores the default rotating code.
+ 2. On the phone or computer (same Wi-Fi): scan the QR code or type the address, enter the code once.
+ 3. A file browser: Internal Storage and SD Card, folders, sizes, free space. **Upload** files or whole
+    folders (also by dropping them on the page), **download**, **new folder**, **rename**, **delete**.
+@@ -20,7 +22,7 @@ Internal Storage and the SD card.
+ |---|---|---|
+ | Where the server runs | Inside Reborn (`reborn_platform::share`, its own threads) | Reborn owns the page, the code and the scan afterwards; no new service, no platform contract change |
+ | Protocol | Plain HTTP on port 80, our own small server on `std::net` | No HTTP crate is vendored; FFmpeg and curl stay without server code. A home network has no certificate for HTTPS |
+-| Who may connect | Anyone on the same network who knows the six-digit code shown on the player's screen; five wrong codes lock for 30 s; a new code every time sharing starts | The traffic is not encrypted, so sharing is off unless the listener opens the page, and never runs unattended |
++| Who may connect | Anyone on the same network who knows the six-digit code shown on the player's screen; five wrong codes lock for 30 s; a new code each time by default, or an optional fixed six-digit code | The traffic is not encrypted, so sharing is off unless the listener opens the page, and never runs unattended |
+ | What is shared | The two music roots only (`/media/internal/music`, `/media/sd`); paths are resolved inside them, links are not followed, names starting with a dot are hidden | The same view a computer gets over USB |
+ | SD card writes | Inside the platform's write window (`media write --holder reborn`), renewed while an upload runs, released after | The card stays read-only between writes (Beta 8.27) |
+ | Uploads | One request per file (`PUT`), written to `.name.part` and renamed when complete; never over an existing file unless the page asked to replace it | A broken transfer leaves no half song in the library |
