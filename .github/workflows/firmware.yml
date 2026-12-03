@@ -78,6 +78,11 @@ jobs:
           umask 022
           git -C Y2Reborn -c user.name='Y2 firmware CI' -c user.email='github-actions[bot]@users.noreply.github.com' commit -am "Add optional fixed Wi-Fi Share code"
           cd Y2Linux
+          # The Alpine CDN no longer has this baseline's pinned APK.
+          package=.cache/apks/libcrypto3-3.5.9-r1.apk
+          mkdir -p "$(dirname "$package")"
+          curl -fsSL --retry 3 https://mirrors.edge.kernel.org/alpine/v3.24/main/x86_64/libcrypto3-3.5.9-r1.apk -o "$package"
+          printf '%s  %s\n' 042026082cc9bc7872d1baa81755c50efa70b05f03b5369fdc5f0a1303009720 "$package" | sha256sum -c -
           python3 tools/build/prepare.py
           python3 tools/production/build.py --public --output out/fixed-wifi-share-code
       - name: Verify and compress firmware images
