@@ -57,19 +57,22 @@ jobs:
           tools/development/platform-gate.sh
   firmware:
     needs: [reborn, platform]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
       CCACHE_DISABLE: '1'
     steps:
       - uses: actions/checkout@v4
-      - run: bash setup-sources.sh
       - name: Prepare firmware build environment
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends build-essential bubblewrap clang pkg-config nasm yasm bc bison flex gawk cpio rsync unzip bzip2 xz-utils e2fsprogs util-linux android-sdk-libsparse-utils libssl-dev libelf-dev ccache fakeroot
           df -h .
           bwrap --unshare-user --unshare-net --ro-bind / / /usr/bin/true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: bash setup-sources.sh
       - name: Record validated patch and build ARM firmware
         run: |
           umask 022
