@@ -85,7 +85,7 @@ jobs:
       - name: Verify and compress firmware images
         run: |
           work=Y2Linux/out/fixed-wifi-share-code
-          e2fsck -fn "$work/buildroot/images/rootfs.ext4"
+          "$work/buildroot/host/sbin/e2fsck" -fn "$work/buildroot/images/rootfs.ext4"
           mkdir artifacts
           gzip -c "$work/buildroot/images/rootfs.ext4" > artifacts/Y2ROOT.img.gz
           gzip -c "$work/BOOTIMG.img" > artifacts/BOOTIMG.img.gz
